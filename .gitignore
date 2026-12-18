@@ -1,0 +1,14 @@
+node_modules/
+*.pem
+*.key
+*.pfx
+*.p12
+*.cer
+*.der
+*.p7b
+*.p7c
+*.mobileconfig
+*.bin
+*.zip
+.env
+.env.*
