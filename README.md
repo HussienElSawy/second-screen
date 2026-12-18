@@ -1,10 +1,13 @@
 # iPad virtual display streamer
 
-This experimental streamer is independent of spacedesk. It captures only an
-active, non-primary `ROOT\MTTVDD` virtual display and shows it as a JPEG stream
-in the iPad's browser. It refuses to select another display or continue if the
-virtual display changes. An iPad running iOS 9.3.5 has decoded a frame from
-the actual virtual display, which the user has confirmed seeing on the iPad.
+If you have an old iPad, now you can use it as a second screen for your
+Windows computer.
+
+This experimental streamer captures only an active, non-primary `ROOT\MTTVDD`
+virtual display and shows it as a JPEG stream in the iPad's browser. It
+refuses to select another display or continue if the virtual display changes.
+An iPad running iOS 9.3.5 has decoded a frame from the actual virtual display,
+which the user has confirmed seeing on the iPad.
 
 Requires Windows, Node.js 18 or later, and the separately installed
 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver).
