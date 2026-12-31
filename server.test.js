@@ -71,6 +71,10 @@ test('short codes resolve to the private viewer and persist across restarts with
   assert.equal(paired.headers.location, `/${token}/`);
   assert.equal(paired.headers['cache-control'], 'no-store');
   paired.resume();
+  const withoutSlash = await request(port, `/pair/${code}`);
+  assert.equal(withoutSlash.statusCode, 303);
+  assert.equal(withoutSlash.headers.location, `/${token}/`);
+  withoutSlash.resume();
   const viewer = await request(port, paired.headers.location);
   assert.equal(viewer.statusCode, 200);
   viewer.resume();
@@ -121,6 +125,36 @@ test('incorrect pairing codes are limited without expiring the code or blocking 
   retry.resume();
 });
 
+test('a new connection link replaces stale saved details without overriding later edits', () => {
+  const page = fs.readFileSync(path.join(__dirname, 'app.html'), 'utf8');
+  const elements = {
+    connection: {}, host: {}, port: {}, token: {}, protocol: {}, notice: {}, message: {},
+    welcome: { style: {} }, viewer: { style: {} }, detailsButton: {},
+    connectionDetails: { style: {} }, saveWarning: { style: {} }
+  };
+  const saved = new Map([
+    ['secondScreenHost', otherExampleHost], ['secondScreenPort', '1234'],
+    ['secondScreenToken', 'ABCDEFGH'], ['secondScreenProtocol', 'http:']
+  ]);
+  const code = accessCodeForToken(token);
+  const browser = {
+    location: { hostname: exampleHost, port: '8766', protocol: 'https:', hash: `#${code}` },
+    document: { getElementById: (id) => elements[id] },
+    window: { localStorage: { getItem: (key) => saved.get(key),
+      setItem: (key, value) => saved.set(key, value) }, addEventListener() {} }
+  };
+  const script = page.match(/<script>([\s\S]*?)<\/script>/)[1];
+  vm.runInNewContext(script, browser);
+  assert.equal(elements.token.value, code);
+  assert.equal(elements.host.value, exampleHost);
+  assert.equal(elements.port.value, '8766');
+  assert.equal(elements.protocol.value, 'https:');
+  elements.token.value = 'ABCDEFGH';
+  elements.connection.onsubmit({ preventDefault() {} });
+  vm.runInNewContext(script, browser);
+  assert.equal(elements.token.value, 'ABCDEFGH');
+});
+
 test('connection app validates and remembers connection details', async (t) => {
   const server = createServer({ clientAddress: loopback, token });
   t.after(() => server.close());
@@ -151,7 +185,7 @@ test('connection app validates and remembers connection details', async (t) => {
     location,
     document: { getElementById: (id) => elements[id] },
     window: { localStorage: { getItem: (key) => saved.get(key),
-      setItem: (key, value) => saved.set(key, value) },
+      setItem: (key, value) => saved.set(key, value), removeItem: (key) => saved.delete(key) },
       addEventListener: (name, callback) => { if (name === 'message') onMessage = callback; } }
   };
   vm.runInNewContext(page.match(/<script>([\s\S]*?)<\/script>/)[1], browser);
@@ -217,7 +251,12 @@ test('connection app validates and remembers connection details', async (t) => {
   vm.runInNewContext(page.match(/<script>([\s\S]*?)<\/script>/)[1], browser);
   assert.equal(elements.token.value, shortCode);
   submit();
-  assert.equal(elements.viewer.src, `http://${otherExampleHost}:8766/pair/${shortCode}/`);
+  assert.equal(elements.viewer.src, `http://${exampleHost}:8766/pair/${shortCode}/`);
+  onMessage({ source: elements.viewer.contentWindow, origin: `http://${exampleHost}:8766`,
+    data: 'second-screen-code-rejected' });
+  assert.match(elements.message.textContent, /Incorrect access code/);
+  assert.equal(elements.connectionDetails.style.display, 'block');
+  assert.equal(saved.has('secondScreenToken'), false);
 });
 
 test('serves an iOS home screen app that fits the display', async (t) => {
@@ -917,19 +956,31 @@ test('launcher keeps HTTPS pairing separate from the HTTP token', (t) => {
   fs.writeFileSync(path.join(dir, 'ensure-vdd.ps1'), 'exit 0\n');
   fs.writeFileSync(path.join(dir, 'server.js'),
     "console.log('TOKEN_HASH=' + require('node:crypto').createHash('sha256')" +
-    ".update(process.env.IPAD_DISPLAY_TOKEN).digest('hex'));\n");
+    ".update(process.env.IPAD_DISPLAY_TOKEN).digest('hex'));\n" +
+    "console.log('TLS_CERT_FILE=' + (process.env.IPAD_TLS_CERT || 'none'));\n");
   fs.writeFileSync(path.join(tlsDir, 'server-cert.pem'), 'test');
   fs.writeFileSync(path.join(tlsDir, 'server-key.pem'), 'test');
-  const run = (tls) => {
+  const interactiveDir = path.join(local, 'SecondScreen', 'certificate-b');
+  for (const name of ['certificate-a', 'certificate-b']) {
+    const certificateDir = path.join(local, 'SecondScreen', name);
+    fs.mkdirSync(certificateDir, { recursive: true });
+    fs.writeFileSync(path.join(certificateDir, 'server-cert.pem'), 'test');
+    fs.writeFileSync(path.join(certificateDir, 'server-key.pem'), 'test');
+  }
+  const run = (tls, interactiveTls = false) => {
     const args = ['-NoProfile', '-File', path.join(dir, 'start-viewer.ps1')];
     if (tls) args.push('-TlsDirectory', tlsDir);
+    const connectionInput = tls ? '' : interactiveTls ? '2\n2\n' : '1\n';
     const child = spawnSync('powershell.exe', args, {
       env: { ...process.env, LOCALAPPDATA: local, IPAD_TLS_CERT: '', IPAD_TLS_KEY: '' },
-      input: `1\n${otherLoopback}\n8766\n1\n`, encoding: 'utf8', timeout: 30000
+      input: `${connectionInput}1\n${otherLoopback}\n8766\n1\n`, encoding: 'utf8', timeout: 30000
     });
     assert.equal(child.status, 0, child.stderr);
     const match = child.stdout.match(/TOKEN_HASH=([a-f0-9]{64})/);
     assert.ok(match, child.stdout);
+    const expectedCert = tls ? path.join(tlsDir, 'server-cert.pem') :
+      interactiveTls ? path.join(interactiveDir, 'server-cert.pem') : 'none';
+    assert.ok(child.stdout.includes(`TLS_CERT_FILE=${expectedCert}`), child.stdout);
     return match[1];
   };
   const httpToken = run(false);
@@ -937,6 +988,14 @@ test('launcher keeps HTTPS pairing separate from the HTTP token', (t) => {
   assert.notEqual(httpToken, httpsToken);
   assert.equal(run(false), httpToken);
   assert.equal(run(true), httpsToken);
+  assert.equal(run(false, true), httpsToken);
+  const invalid = spawnSync('powershell.exe', ['-NoProfile', '-File', path.join(dir, 'start-viewer.ps1')], {
+    env: { ...process.env, LOCALAPPDATA: local, IPAD_TLS_CERT: '', IPAD_TLS_KEY: '' },
+    input: '2\n9\n', encoding: 'utf8', timeout: 30000
+  });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /Invalid certificate selection/);
+  assert.doesNotMatch(invalid.stdout, /TOKEN_HASH=/);
 });
 
 test('per-user setup preserves existing files and pairing data', (t) => {
@@ -1156,6 +1215,14 @@ test('protects the viewer with TLS when a certificate is configured', async (t) 
   assert.equal(response.statusCode, 200);
   assert.equal(response.socket.getProtocol(), 'TLSv1.2');
   response.resume();
+  const pairing = await new Promise((resolve, reject) => {
+    https.get({ host: loopback, port, path: `/pair/${accessCodeForToken(token)}/`, ca: cert,
+      servername: 'localhost', maxVersion: 'TLSv1.2' }, resolve).on('error', reject);
+  });
+  assert.equal(pairing.statusCode, 303);
+  assert.equal(pairing.headers.location, `/${token}/`);
+  assert.equal(pairing.socket.getProtocol(), 'TLSv1.2');
+  pairing.resume();
   await assert.rejects(new Promise((resolve, reject) => {
     https.get({ host: loopback, port, path: `/${token}/`, servername: 'localhost' }, resolve)
       .on('error', reject);

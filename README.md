@@ -14,6 +14,25 @@ Requires Windows, Node.js 18 or later, and the separately installed
 The virtual display must not be the primary display; the server manages its
 connection to the extended desktop.
 
+## Project files
+
+- `Start Second Screen.cmd` is the double-click launcher. It runs
+  `start-viewer.ps1` and keeps the window open so you can read any errors.
+- `start-viewer.ps1`, `capture.ps1` and `ensure-vdd.ps1` are PowerShell
+  scripts for setup, screen capture and the virtual-display check.
+- `server.js`, `display-controller.js`, `app.html` and `icon.png` run the
+  streaming server and iPad viewer.
+- `install.ps1` provides optional per-user installation. `new-certificate.ps1`
+  is only needed for HTTPS setup.
+- `server.test.js` and `build-archive.ps1` are developer tools for testing
+  and creating a release archive; they are not needed to start the viewer.
+- `.gitignore` and the hidden `.git` folder are for Git. `README.md` contains
+  the instructions you are reading.
+
+The `.cmd` and `.ps1` files have different roles: the former provides a
+convenient Windows launcher, while the latter contain the PowerShell logic.
+Keep them together with the other app files when running from this folder.
+
 ## Automatic display connection
 
 While the server is running, it disconnects the virtual monitor from the
@@ -65,7 +84,9 @@ Removal refuses to delete modified or unexpected files and preserves pairing,
 certificates, Node.js and the driver.
 
 Double-click `Start Second Screen.cmd` for an experimental setup prompt that
-checks the driver, lists network addresses, and asks for the iPad IP and port.
+checks the driver, offers HTTP or HTTPS, lists network addresses, and asks for
+the iPad IP and port. For HTTPS, select the existing certificate whose root is
+trusted on the iPad; see the HTTPS instructions below if you need to create one.
 It also offers faster lower-resolution profiles. These can reduce image
 sharpness and use more CPU; they do not guarantee a particular frame rate.
 Connect both devices to the same trusted Wi-Fi network. On iOS 9, find the

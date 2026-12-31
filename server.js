@@ -14,7 +14,7 @@ const MAX_FRAME = 4 * 1024 * 1024;
 const captureScript = path.join(__dirname, 'capture.ps1');
 const icon = fs.readFileSync(path.join(__dirname, 'icon.png'));
 const app = fs.readFileSync(path.join(__dirname, 'app.html'));
-const appManifest = 'CACHE MANIFEST\n# Second Screen app shell v4\nCACHE:\n/app/\n/app/icon.png\nNETWORK:\n*\n';
+const appManifest = 'CACHE MANIFEST\n# Second Screen app shell v5\nCACHE:\n/app/\n/app/icon.png\nNETWORK:\n*\n';
 const powershell = path.join(process.env.SystemRoot || 'C:\\Windows',
   'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
@@ -526,7 +526,9 @@ connect();
     }).end(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Second Screen</title></head><body><p>${message}</p>
 <button onclick="parent.postMessage('second-screen-change-connection', '*')">Change connection details</button>
-<p>Or return to the connection app and enter the code shown on the computer.</p></body></html>`);
+<p>Or return to the connection app and enter the code shown on the computer.</p>
+${status === 404 ? "<script>parent.postMessage('second-screen-code-rejected', '*');</script>" : ''}
+</body></html>`);
   }
 
   function finishTouch(status, message, child) {
@@ -635,7 +637,7 @@ connect();
           { 'Retry-After': String(retryAfter) });
         return;
       }
-      const match = /^\/pair\/([A-HJ-NP-Z2-9]{8})\/$/i.exec(req.url);
+      const match = /^\/pair\/([A-HJ-NP-Z2-9]{8})\/?$/i.exec(req.url);
       if (!match || !crypto.timingSafeEqual(Buffer.from(match[1].toUpperCase()), accessCode)) {
         failedPairings.push(now);
         pairingError(res, 404, 'Incorrect access code.');

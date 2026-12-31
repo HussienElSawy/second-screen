@@ -53,22 +53,28 @@ var connectionDetails = document.getElementById('connectionDetails');
 var saveWarning = document.getElementById('saveWarning');
 var viewerOrigin = '';
 var storage = null;
+var initialToken = location.hash.substring(1);
+function validAccessCode(value) {
+  return /^[A-HJ-NP-Z2-9]{8}$/i.test(value) || /^[a-f0-9]{48}$/.test(value);
+}
+var launchDetails = validAccessCode(initialToken)
+  ? location.protocol + '//' + location.hostname + ':' + location.port + '#' + initialToken : '';
 host.value = location.hostname;
 port.value = location.port || (location.protocol === 'https:' ? '443' : '80');
 protocol.value = location.protocol;
 try {
   storage = window.localStorage;
-  host.value = storage.getItem('secondScreenHost') || host.value;
-  port.value = storage.getItem('secondScreenPort') || port.value;
-  token.value = storage.getItem('secondScreenToken') || '';
-  protocol.value = storage.getItem('secondScreenProtocol') || protocol.value;
+  if (launchDetails && storage.getItem('secondScreenLaunch') !== launchDetails) {
+    token.value = initialToken;
+  } else {
+    host.value = storage.getItem('secondScreenHost') || host.value;
+    port.value = storage.getItem('secondScreenPort') || port.value;
+    token.value = storage.getItem('secondScreenToken') || '';
+    protocol.value = storage.getItem('secondScreenProtocol') || protocol.value;
+  }
 } catch (error) {
   storage = null;
   message.textContent = 'Connection details cannot be saved on this device.';
-}
-var initialToken = location.hash.substring(1);
-function validAccessCode(value) {
-  return /^[A-HJ-NP-Z2-9]{8}$/i.test(value) || /^[a-f0-9]{48}$/.test(value);
 }
 if (!token.value && validAccessCode(initialToken)) token.value = initialToken;
 function updateNotice() {
@@ -121,6 +127,7 @@ form.onsubmit = function (event) {
       storage.setItem('secondScreenPort', portText);
       storage.setItem('secondScreenToken', accessToken);
       storage.setItem('secondScreenProtocol', protocol.value);
+      if (launchDetails) storage.setItem('secondScreenLaunch', launchDetails);
       saved = true;
     } catch (error) {
       saveWarning.textContent = 'Connection details could not be saved; you may need to enter them again.';
@@ -139,13 +146,24 @@ form.onsubmit = function (event) {
 };
 window.addEventListener('message', function (event) {
   if (event.source !== viewer.contentWindow || event.origin !== viewerOrigin ||
-      event.data !== 'second-screen-change-connection') return;
+      (event.data !== 'second-screen-change-connection' &&
+       event.data !== 'second-screen-code-rejected')) return;
   viewer.removeAttribute('src');
   viewer.style.display = 'none';
   saveWarning.style.display = 'none';
   viewerOrigin = '';
   welcome.style.display = 'block';
   connectionDetails.style.display = 'block';
+  if (event.data === 'second-screen-code-rejected') {
+    message.textContent = 'Incorrect access code. Check the code and HTTP/HTTPS selection shown on the computer.';
+    if (storage) {
+      try {
+        storage.removeItem('secondScreenToken');
+      } catch (error) {
+        message.textContent += ' The saved code could not be cleared.';
+      }
+    }
+  }
 });
 </script>
 </body>

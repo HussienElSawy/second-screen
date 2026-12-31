@@ -50,6 +50,44 @@ if ($Check) {
     return
 }
 
+if (-not $TlsDirectory -and -not ($env:IPAD_TLS_CERT -and $env:IPAD_TLS_KEY)) {
+    Write-Host 'Choose a connection:'
+    Write-Host '1. HTTP (unencrypted; trusted Wi-Fi only)'
+    Write-Host '2. HTTPS (requires a trusted certificate on the iPad)'
+    $connection = Read-Host 'Connection [1]'
+    if ($connection -eq '') { $connection = '1' }
+    if ($connection -notin @('1', '2')) { throw 'Invalid connection selection.' }
+    if ($connection -eq '2') {
+        if (-not $env:LOCALAPPDATA) { throw 'The current user profile path is unavailable.' }
+        $certificateRoot = Join-Path $env:LOCALAPPDATA 'SecondScreen'
+        $certificates = @(
+            if (Test-Path -LiteralPath $certificateRoot -PathType Container) {
+                Get-ChildItem -LiteralPath $certificateRoot -Directory -Filter 'certificate-*' |
+                    Where-Object {
+                        (Test-Path -LiteralPath (Join-Path $_.FullName 'server-cert.pem') -PathType Leaf) -and
+                        (Test-Path -LiteralPath (Join-Path $_.FullName 'server-key.pem') -PathType Leaf)
+                    } | Sort-Object Name
+            }
+        )
+        if ($certificates.Count -eq 0) {
+            throw 'No existing certificate found. Create one with new-certificate.ps1, then trust its root certificate on the iPad.'
+        }
+        Write-Host 'Choose the certificate whose root is already trusted on the iPad:'
+        for ($i = 0; $i -lt $certificates.Count; $i++) {
+            Write-Host ("{0}. {1}" -f ($i + 1), $certificates[$i].FullName)
+        }
+        $choice = Read-Host 'Certificate number'
+        $certificateNumber = 0
+        if (-not [int]::TryParse($choice, [ref]$certificateNumber) -or
+            $certificateNumber -lt 1 -or $certificateNumber -gt $certificates.Count) {
+            throw 'Invalid certificate selection.'
+        }
+        $TlsDirectory = $certificates[$certificateNumber - 1].FullName
+        $certificatePath = Join-Path $TlsDirectory 'server-cert.pem'
+        $keyPath = Join-Path $TlsDirectory 'server-key.pem'
+    }
+}
+
 Write-Host 'Select the computer network address that can reach the iPad:'
 for ($i = 0; $i -lt $addresses.Count; $i++) {
     Write-Host ("{0}. {1} ({2})" -f ($i + 1), $addresses[$i].Address, $addresses[$i].Name)
