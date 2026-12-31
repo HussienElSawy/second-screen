@@ -1,5 +1,7 @@
 param(
     [switch]$Check,
+    [switch]$CheckAvailable,
+    [switch]$ManageDisplay,
     [switch]$AllowTouch,
     [switch]$TouchDryRun,
     [ValidateRange(1, 60)][int]$Fps = 30,
@@ -22,6 +24,7 @@ using System.IO;
 using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using System.Threading;
 
 public static class IpadVirtualCapture {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -111,15 +114,188 @@ public static class IpadVirtualCapture {
         public Rectangle Bounds;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DEVMODE {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        public ushort SpecVersion, DriverVersion, Size, DriverExtra;
+        public uint Fields;
+        public int X, Y;
+        public uint Orientation, FixedOutput;
+        public short Color, Duplex, YResolution, TTOption, Collate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string FormName;
+        public ushort LogPixels;
+        public uint BitsPerPel, Width, Height, DisplayFlags, Frequency;
+        public uint ICMMethod, ICMIntent, MediaType, DitherType, Reserved1, Reserved2;
+        public uint PanningWidth, PanningHeight;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool EnumDisplaySettings(string name, int index, ref DEVMODE mode);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int ChangeDisplaySettingsEx(string name, ref DEVMODE mode,
+        IntPtr window, uint flags, IntPtr parameter);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "ChangeDisplaySettingsExW")]
+    static extern int ApplyDisplaySettings(string name, IntPtr mode,
+        IntPtr window, uint flags, IntPtr parameter);
+
+    static bool IsVirtual(DISPLAY_DEVICE device) {
+        return device.DeviceID != null &&
+            (String.Equals(device.DeviceID, @"ROOT\MTTVDD", StringComparison.OrdinalIgnoreCase) ||
+             device.DeviceID.StartsWith(@"ROOT\MTTVDD\", StringComparison.OrdinalIgnoreCase));
+    }
+
+    static DISPLAY_DEVICE FindVirtualDevice() {
+        DISPLAY_DEVICE found = new DISPLAY_DEVICE();
+        int matches = 0;
+        for (uint i = 0; ; i++) {
+            DISPLAY_DEVICE device = new DISPLAY_DEVICE();
+            device.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+            if (!EnumDisplayDevices(null, i, ref device, 0)) break;
+            if (!IsVirtual(device)) continue;
+            if ((device.StateFlags & 4) != 0)
+                throw new InvalidOperationException("The virtual display is primary; automatic control refused.");
+            found = device;
+            matches++;
+        }
+        if (matches != 1)
+            throw new InvalidOperationException("Exactly one installed Virtual Display Driver display is required.");
+        return found;
+    }
+
+    static DEVMODE ReadMode(string name, int index) {
+        DEVMODE mode = new DEVMODE();
+        mode.Size = (ushort)Marshal.SizeOf(typeof(DEVMODE));
+        if (!EnumDisplaySettings(name, index, ref mode))
+            throw new InvalidOperationException("Could not read the virtual display mode.");
+        return mode;
+    }
+
+    public static void CheckAvailable() {
+        SetProcessDPIAware();
+        DISPLAY_DEVICE device = FindVirtualDevice();
+        Console.WriteLine("{0}: virtual display available ({1}).", device.DeviceName,
+            (device.StateFlags & 1) != 0 ? "active" : "disconnected");
+    }
+
+    static Dictionary<string, Rectangle> OtherDisplayBounds() {
+        Dictionary<string, Rectangle> result = new Dictionary<string, Rectangle>();
+        for (uint i = 0; ; i++) {
+            DISPLAY_DEVICE device = new DISPLAY_DEVICE();
+            device.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+            if (!EnumDisplayDevices(null, i, ref device, 0)) break;
+            if ((device.StateFlags & 1) == 0 || IsVirtual(device)) continue;
+            DEVMODE mode = ReadMode(device.DeviceName, -1);
+            result.Add(device.DeviceName, new Rectangle(mode.X, mode.Y, (int)mode.Width, (int)mode.Height));
+        }
+        return result;
+    }
+
+    static void SetDisplay(bool enabled, ref DEVMODE saved) {
+        DISPLAY_DEVICE device = FindVirtualDevice();
+        bool active = (device.StateFlags & 1) != 0;
+        if (active == enabled) return;
+        Dictionary<string, Rectangle> others = OtherDisplayBounds();
+        DEVMODE mode;
+        if (enabled) {
+            mode = saved;
+            if (mode.Width == 0 || mode.Height == 0) mode = ReadMode(device.DeviceName, -2);
+            if (mode.Width == 0 || mode.Height == 0) {
+                bool found = false;
+                for (int i = 0; ; i++) {
+                    DEVMODE candidate = new DEVMODE();
+                    candidate.Size = (ushort)Marshal.SizeOf(typeof(DEVMODE));
+                    if (!EnumDisplaySettings(device.DeviceName, i, ref candidate)) break;
+                    if (candidate.Width != 1024 || candidate.Height != 768 || candidate.Frequency != 60) continue;
+                    mode = candidate;
+                    found = true;
+                    break;
+                }
+                if (!found)
+                    throw new InvalidOperationException("No saved mode or supported 1024x768 at 60 Hz mode; configure the virtual display in Windows first.");
+            }
+            if (mode.Width == 0 || mode.Height == 0 || mode.Width > 4096 || mode.Height > 4096 ||
+                (long)mode.Width * mode.Height > 8294400)
+                throw new InvalidOperationException("The saved virtual display resolution is unsafe.");
+            int right = Int32.MinValue, top = 0;
+            foreach (Rectangle bounds in others.Values) {
+                if (bounds.Right > right) { right = bounds.Right; top = bounds.Top; }
+            }
+            if (right == Int32.MinValue)
+                throw new InvalidOperationException("No other active display; automatic activation refused.");
+            mode.X = right;
+            mode.Y = top;
+            mode.Fields = 0x20 | 0x40000 | 0x80000 | 0x100000 | 0x400000;
+        } else {
+            GetVirtualDisplay();
+            saved = ReadMode(device.DeviceName, -1);
+            mode = saved;
+            mode.Width = mode.Height = 0;
+            mode.Fields = 0x20 | 0x80000 | 0x100000;
+        }
+        mode.Size = (ushort)Marshal.SizeOf(typeof(DEVMODE));
+        mode.DriverExtra = 0;
+        // Stage and apply only this device; a global reset can apply unrelated pending changes.
+        int result = ChangeDisplaySettingsEx(device.DeviceName, ref mode, IntPtr.Zero, 0x10000001, IntPtr.Zero);
+        if (result == 0) result = ApplyDisplaySettings(device.DeviceName, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
+        if (result != 0)
+            throw new InvalidOperationException("Virtual display change failed: " + result);
+        for (int attempt = 0; attempt < 30; attempt++) {
+            DISPLAY_DEVICE current = FindVirtualDevice();
+            if (((current.StateFlags & 1) != 0) == enabled) {
+                Dictionary<string, Rectangle> after = OtherDisplayBounds();
+                if (after.Count != others.Count)
+                    throw new InvalidOperationException("Other displays changed during the virtual display transition.");
+                foreach (KeyValuePair<string, Rectangle> item in others) {
+                    Rectangle bounds;
+                    if (!after.TryGetValue(item.Key, out bounds) || bounds != item.Value)
+                        throw new InvalidOperationException("Other display geometry changed during the virtual display transition.");
+                }
+                if (enabled) GetVirtualDisplay();
+                return;
+            }
+            Thread.Sleep(100);
+        }
+        throw new InvalidOperationException("Virtual display did not reach the requested state.");
+    }
+
+    public static void ManageDisplay() {
+        SetProcessDPIAware();
+        using (Mutex owner = new Mutex(false, @"Local\SecondScreenVirtualDisplay")) {
+            bool acquired;
+            try { acquired = owner.WaitOne(0); }
+            catch (AbandonedMutexException) { acquired = true; }
+            if (!acquired) throw new InvalidOperationException("Another Second Screen server controls the virtual display.");
+            DEVMODE saved = new DEVMODE();
+            try {
+                SetDisplay(false, ref saved);
+                Console.WriteLine("READY");
+                Console.Out.Flush();
+                while (true) {
+                    Task<string> input = Task.Run(() => Console.In.ReadLine());
+                    if (!input.Wait(30000)) throw new InvalidOperationException("Display controller heartbeat timed out.");
+                    string command = input.GetAwaiter().GetResult();
+                    if (command == null || command == "QUIT") break;
+                    if (command == "PING") continue;
+                    if (command != "ENABLE" && command != "DISABLE")
+                        throw new InvalidOperationException("Unknown display controller command.");
+                    SetDisplay(command == "ENABLE", ref saved);
+                    Console.WriteLine(command == "ENABLE" ? "ENABLED" : "DISABLED");
+                    Console.Out.Flush();
+                }
+            } finally {
+                try { SetDisplay(false, ref saved); }
+                finally { owner.ReleaseMutex(); }
+            }
+        }
+    }
+
     static Display GetVirtualDisplay() {
         string name = null;
         for (uint i = 0; ; i++) {
             DISPLAY_DEVICE device = new DISPLAY_DEVICE();
             device.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
             if (!EnumDisplayDevices(null, i, ref device, 0)) break;
-            if ((device.StateFlags & 1) == 0 || device.DeviceID == null ||
-                !(String.Equals(device.DeviceID, @"ROOT\MTTVDD", StringComparison.OrdinalIgnoreCase) ||
-                  device.DeviceID.StartsWith(@"ROOT\MTTVDD\", StringComparison.OrdinalIgnoreCase))) continue;
+            if ((device.StateFlags & 1) == 0 || !IsVirtual(device)) continue;
             if ((device.StateFlags & 4) != 0) throw new InvalidOperationException("The virtual display is primary; refusing to capture it.");
             if (name != null) throw new InvalidOperationException("More than one virtual display is active; refusing to choose.");
             name = device.DeviceName;
@@ -343,4 +519,7 @@ public static class IpadVirtualCapture {
 }
 '@
 Add-Type -TypeDefinition $source -ReferencedAssemblies System.Drawing
-if ($Check) { [IpadVirtualCapture]::Check() } else { [IpadVirtualCapture]::Run($Fps, $Quality, $ScalePercent, $AllowTouch.IsPresent, $TouchDryRun.IsPresent) }
+if ($CheckAvailable) { [IpadVirtualCapture]::CheckAvailable() }
+elseif ($ManageDisplay) { [IpadVirtualCapture]::ManageDisplay() }
+elseif ($Check) { [IpadVirtualCapture]::Check() }
+else { [IpadVirtualCapture]::Run($Fps, $Quality, $ScalePercent, $AllowTouch.IsPresent, $TouchDryRun.IsPresent) }

@@ -38,8 +38,12 @@ $addresses = @(
 if (-not $addresses) { throw 'No active IPv4 network address was found.' }
 
 $capture = Join-Path $PSScriptRoot 'capture.ps1'
-& powershell.exe -NoProfile -NonInteractive -File $capture -Check
-if ($LASTEXITCODE -ne 0) { throw 'Virtual display check failed. Install and enable the supported driver first.' }
+& powershell.exe -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'ensure-vdd.ps1') -Repair
+if ($LASTEXITCODE -ne 0) { throw 'Virtual display repair failed.' }
+& powershell.exe -NoProfile -NonInteractive -File $capture -CheckAvailable
+if ($LASTEXITCODE -ne 0) {
+    throw 'Virtual display is still missing. Finish Download & install in Virtual Driver Control, set the display count to at least one, and start Second Screen again.'
+}
 if ($Check) {
     Write-Output "Available IPv4 addresses: $($addresses.Count)"
     if ($TlsDirectory) { Write-Output 'TLS certificate and key files are present.' }
@@ -103,6 +107,7 @@ if ($bytes.Length -ne 24) { throw 'The saved viewer token has an invalid length.
 $token = -join ($bytes | ForEach-Object { $_.ToString('x2') })
 
 Write-Host 'Starting viewer. Keep this window open; press Ctrl+C to stop.'
+Write-Host 'The virtual monitor activates for a viewer and disconnects 10 seconds after the stream stops.'
 if ($TlsDirectory -or ($env:IPAD_TLS_CERT -and $env:IPAD_TLS_KEY)) {
     Write-Host 'HTTPS requires the iPad to trust the independently verified certificate.'
 } else {

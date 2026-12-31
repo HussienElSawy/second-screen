@@ -21,6 +21,8 @@ $names = @(
     'app.html',
     'icon.png',
     'capture.ps1',
+    'display-controller.js',
+    'ensure-vdd.ps1',
     'server.js',
     'server.test.js'
 )

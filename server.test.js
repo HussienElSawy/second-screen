@@ -12,7 +12,8 @@ const { spawnSync } = require('node:child_process');
 const { EventEmitter, once } = require('node:events');
 const { PassThrough, Writable } = require('node:stream');
 const vm = require('node:vm');
-const { createServer, tlsCredentialsForAddress } = require('./server');
+const { createServer, tlsCredentialsForAddress, accessCodeForToken } = require('./server');
+const { createDisplayController } = require('./display-controller');
 
 const token = 'a'.repeat(48);
 const loopback = [127, 0, 0, 1].join('.');
@@ -56,6 +57,68 @@ test('only the configured client and secret URL can access the page', async (t) 
   const wrongClient = await request(otherPort, `/${token}/`);
   assert.equal(wrongClient.statusCode, 404);
   wrongClient.resume();
+});
+
+test('short codes resolve to the private viewer and persist across restarts without expiry', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const code = accessCodeForToken(token);
+  assert.match(code, /^[A-HJ-NP-Z2-9]{8}$/);
+  const server = createServer({ clientAddress: loopback, token });
+  t.after(() => server.close());
+  const port = await listen(server);
+  const paired = await request(port, `/pair/${code.toLowerCase()}/`);
+  assert.equal(paired.statusCode, 303);
+  assert.equal(paired.headers.location, `/${token}/`);
+  assert.equal(paired.headers['cache-control'], 'no-store');
+  paired.resume();
+  const viewer = await request(port, paired.headers.location);
+  assert.equal(viewer.statusCode, 200);
+  viewer.resume();
+  await new Promise((resolve) => server.close(resolve));
+
+  t.mock.timers.tick(365 * 24 * 60 * 60 * 1000);
+  const restarted = createServer({ clientAddress: loopback, token });
+  t.after(() => restarted.close());
+  const restartedPort = await listen(restarted);
+  const reused = await request(restartedPort, `/pair/${code}/`);
+  assert.equal(reused.statusCode, 303);
+  reused.resume();
+
+  const other = createServer({ clientAddress: exampleHost, token });
+  t.after(() => other.close());
+  const otherPort = await listen(other);
+  const denied = await request(otherPort, `/pair/${code}/`);
+  assert.equal(denied.statusCode, 404);
+  assert.equal(denied.headers.location, undefined);
+  denied.resume();
+});
+
+test('incorrect pairing codes are limited without expiring the code or blocking saved secret URLs', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const server = createServer({ clientAddress: loopback, token });
+  t.after(() => server.close());
+  const port = await listen(server);
+  const code = accessCodeForToken(token);
+  const incorrect = (code[0] === 'A' ? 'B' : 'A') + code.slice(1);
+  for (const value of ['invalid', '00000000', 'IIIIIIII', incorrect, incorrect]) {
+    const denied = await request(port, `/pair/${value}/`);
+    assert.equal(denied.statusCode, 404);
+    assert.equal(denied.headers.location, undefined);
+    const chunks = [];
+    for await (const chunk of denied) chunks.push(chunk);
+    assert.match(Buffer.concat(chunks).toString(), /second-screen-change-connection/);
+  }
+  const limited = await request(port, `/pair/${code}/`);
+  assert.equal(limited.statusCode, 429);
+  assert.equal(limited.headers['retry-after'], '60');
+  limited.resume();
+  const saved = await request(port, `/${token}/`);
+  assert.equal(saved.statusCode, 200);
+  saved.resume();
+  t.mock.timers.tick(60000);
+  const retry = await request(port, `/pair/${code}/`);
+  assert.equal(retry.statusCode, 303);
+  retry.resume();
 });
 
 test('connection app validates and remembers connection details', async (t) => {
@@ -140,6 +203,21 @@ test('connection app validates and remembers connection details', async (t) => {
   assert.match(elements.saveWarning.textContent, /could not be saved/);
   assert.equal(elements.saveWarning.style.display, 'block');
   assert.equal(elements.viewer.src, `http://${otherExampleHost}:8766/${'b'.repeat(48)}/`);
+  browser.window.localStorage.setItem = (key, value) => saved.set(key, value);
+  const shortCode = accessCodeForToken(token);
+  elements.token.value = shortCode.slice(0, -1);
+  submit();
+  assert.match(elements.message.textContent, /8-character access code/);
+  elements.token.value = '  ' + shortCode.toLowerCase() + '  ';
+  submit();
+  assert.equal(elements.viewer.src, `http://${otherExampleHost}:8766/pair/${shortCode}/`);
+  assert.equal(saved.get('secondScreenToken'), shortCode);
+  saved.delete('secondScreenToken');
+  location.hash = '#' + shortCode;
+  vm.runInNewContext(page.match(/<script>([\s\S]*?)<\/script>/)[1], browser);
+  assert.equal(elements.token.value, shortCode);
+  submit();
+  assert.equal(elements.viewer.src, `http://${otherExampleHost}:8766/pair/${shortCode}/`);
 });
 
 test('serves an iOS home screen app that fits the display', async (t) => {
@@ -497,6 +575,174 @@ test('keeps computer JPEG quality when only image detail is overridden', async (
   await stopped;
 });
 
+test('activates only an authenticated stream and waits before starting capture', async (t) => {
+  let activate;
+  let idle;
+  let idleCount = 0;
+  let captureCount = 0;
+  const activation = new Promise((resolve) => { activate = resolve; });
+  const released = new Promise((resolve) => { idle = resolve; });
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin = new Writable({
+    write(_chunk, _encoding, callback) { callback(); },
+    final(callback) { callback(); child.emit('close', 0, null); }
+  });
+  let enableCount = 0;
+  const server = createServer({ clientAddress: loopback, token,
+    displayControl: {
+      enable() { enableCount++; return activation; },
+      idle() { idleCount++; idle(); },
+      close() {}
+    },
+    capture() { captureCount++; return child; }
+  });
+  t.after(() => server.close());
+  const port = await listen(server);
+  for (const url of ['/app/', '/wrong/stream', `/${token}/stream?scale=101`]) {
+    const response = await request(port, url);
+    response.resume();
+  }
+  assert.equal(enableCount, 0);
+  const streaming = request(port, `/${token}/stream`);
+  while (enableCount === 0) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(captureCount, 0);
+  const busy = await request(port, `/${token}/stream`);
+  assert.equal(busy.statusCode, 409);
+  busy.resume();
+  activate();
+  const response = await streaming;
+  assert.equal(response.statusCode, 200);
+  assert.equal(captureCount, 1);
+  response.destroy();
+  await released;
+  assert.equal(idleCount, 1);
+});
+
+test('reports activation failures instead of starting capture', async (t) => {
+  let captured = false;
+  const server = createServer({ clientAddress: loopback, token,
+    displayControl: { enable: async () => { throw new Error('test activation failure'); }, close() {} },
+    capture() { captured = true; }
+  });
+  t.after(() => server.close());
+  const port = await listen(server);
+  const response = await request(port, `/${token}/stream`);
+  assert.equal(response.statusCode, 503);
+  response.resume();
+  assert.equal(captured, false);
+});
+
+test('cancels activation when the viewer leaves before the display is ready', async (t) => {
+  let activate;
+  let began;
+  let released;
+  let captured = false;
+  const activation = new Promise((resolve) => { activate = resolve; });
+  const started = new Promise((resolve) => { began = resolve; });
+  const idle = new Promise((resolve) => { released = resolve; });
+  const server = createServer({ clientAddress: loopback, token,
+    displayControl: {
+      enable() { began(); return activation; },
+      idle() { released(); },
+      close() {}
+    },
+    capture() { captured = true; }
+  });
+  t.after(() => server.close());
+  const port = await listen(server);
+  const req = http.get({ host: loopback, port, path: `/${token}/stream` });
+  req.on('error', () => {});
+  await started;
+  const closed = new Promise((resolve) => req.once('close', resolve));
+  req.destroy();
+  await closed;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  activate();
+  await idle;
+  assert.equal(captured, false);
+});
+
+test('stops a silent viewer after its heartbeat lease expires', { timeout: 10000 }, async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  let released;
+  const idle = new Promise((resolve) => { released = resolve; });
+  child.stdin = new Writable({
+    write(_chunk, _encoding, callback) { callback(); },
+    final(callback) { callback(); child.emit('close', 0, null); }
+  });
+  const server = createServer({ clientAddress: loopback, token,
+    displayControl: { enable: async () => {}, idle: released, close() {} },
+    capture: () => child
+  });
+  t.after(() => server.close());
+  const port = await listen(server);
+  const response = await request(port, `/${token}/stream`);
+  response.on('error', () => {});
+  t.after(() => response.destroy());
+  t.mock.timers.tick(31000);
+  await idle;
+  assert.equal(child.stdin.writableEnded, true);
+});
+
+test('display controller keeps reconnects active and disconnects after the idle grace period', async (t) => {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  const commands = [];
+  child.stdin = new Writable({
+    write(chunk, _encoding, callback) {
+      for (const command of chunk.toString().trim().split('\n')) {
+        commands.push(command);
+        if (command === 'ENABLE' || command === 'DISABLE')
+          setImmediate(() => child.stdout.write(command === 'ENABLE' ? 'ENABLED\n' : 'DISABLED\n'));
+      }
+      callback();
+    },
+    final(callback) { callback(); setImmediate(() => child.emit('close', 0)); }
+  });
+  const errors = [];
+  const control = createDisplayController({ start: () => child, idleDelay: 40,
+    onError: (message) => errors.push(message) });
+  t.after(() => control.close());
+  child.stdout.write('READY\n');
+  await control.ready;
+  await control.enable();
+  control.idle();
+  await control.enable();
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.deepEqual(commands, ['ENABLE']);
+  control.idle();
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.deepEqual(commands, ['ENABLE', 'DISABLE']);
+  await control.enable();
+  assert.deepEqual(commands, ['ENABLE', 'DISABLE', 'ENABLE']);
+  control.close();
+  assert.equal(commands.at(-1), 'QUIT');
+  assert.deepEqual(errors, []);
+});
+
+test('display controller fails pending activation if its helper exits', async () => {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin = new PassThrough();
+  const errors = [];
+  const control = createDisplayController({ start: () => child, onError: (message) => errors.push(message) });
+  child.stdout.write('READY\n');
+  await control.ready;
+  const enabling = control.enable();
+  await new Promise((resolve) => setImmediate(resolve));
+  child.emit('close', 1);
+  await assert.rejects(enabling, /exited with 1/);
+  assert.equal(errors.length, 1);
+  control.close();
+});
+
 test('rejects invalid client addresses and tokens', () => {
   assert.throws(() => createServer({ clientAddress: 'invalid', token }), /IPv4/);
   assert.throws(() => createServer({ clientAddress: loopback, token: 'short' }), /token/);
@@ -668,6 +914,7 @@ test('launcher keeps HTTPS pairing separate from the HTTP token', (t) => {
   fs.mkdirSync(tlsDir);
   fs.copyFileSync(path.join(__dirname, 'start-viewer.ps1'), path.join(dir, 'start-viewer.ps1'));
   fs.writeFileSync(path.join(dir, 'capture.ps1'), 'exit 0\n');
+  fs.writeFileSync(path.join(dir, 'ensure-vdd.ps1'), 'exit 0\n');
   fs.writeFileSync(path.join(dir, 'server.js'),
     "console.log('TOKEN_HASH=' + require('node:crypto').createHash('sha256')" +
     ".update(process.env.IPAD_DISPLAY_TOKEN).digest('hex'));\n");
@@ -705,7 +952,8 @@ test('per-user setup preserves existing files and pairing data', (t) => {
   const shortcut = path.join(programs, 'Second Screen.lnk');
   const pairing = path.join(local, 'SecondScreen', 'viewer-token.bin');
   const files = ['README.md', 'Start Second Screen.cmd', 'start-viewer.ps1', 'new-certificate.ps1',
-    'install.ps1', 'app.html', 'icon.png', 'capture.ps1', 'server.js', 'installed-files.json'];
+    'install.ps1', 'app.html', 'icon.png', 'capture.ps1', 'display-controller.js', 'ensure-vdd.ps1',
+    'server.js', 'installed-files.json'];
   fs.mkdirSync(programs, { recursive: true });
   fs.mkdirSync(path.dirname(pairing), { recursive: true });
   fs.writeFileSync(pairing, 'existing pairing');
@@ -781,7 +1029,8 @@ test('builds an allowlisted archive without overwriting existing files', (t) => 
   assert.equal(listing.status, 0, listing.stderr);
   const entries = JSON.parse(listing.stdout);
   const expected = ['README.md', 'Start Second Screen.cmd', 'start-viewer.ps1', 'new-certificate.ps1',
-    'install.ps1', 'build-archive.ps1', 'app.html', 'icon.png', 'capture.ps1', 'server.js', 'server.test.js'];
+    'install.ps1', 'build-archive.ps1', 'app.html', 'icon.png', 'capture.ps1', 'display-controller.js',
+    'ensure-vdd.ps1', 'server.js', 'server.test.js'];
   assert.deepEqual(entries.map((item) => item.name).sort(), expected.sort());
   for (const entry of entries) {
     const hash = crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname, entry.name))).digest('base64');

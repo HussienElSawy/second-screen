@@ -11,7 +11,37 @@ which the user has confirmed seeing on the iPad.
 
 Requires Windows, Node.js 18 or later, and the separately installed
 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver).
-The Windows display must be active in extended mode, not the primary display.
+The virtual display must not be the primary display; the server manages its
+connection to the extended desktop.
+
+## Automatic display connection
+
+While the server is running, it disconnects the virtual monitor from the
+Windows desktop when idle and activates it when an authenticated iPad stream
+connects. Physical displays are not selected for control. Only one server can
+own automatic display control at a time; stop older server instances first.
+
+After the viewer closes, the virtual monitor disconnects after a 10-second
+grace period. Reconnecting during that period keeps it active. If Wi-Fi drops
+without closing the connection, a 30-second viewer heartbeat timeout stops the
+stream before the grace period begins. Closing or hiding the viewer releases
+its stream. The installed virtual display device may remain visible in Device
+Manager or Windows display settings, but it no longer extends the desktop.
+
+Activation places the virtual display to the right of the active desktop.
+Its resolution is retained during that server session. If Windows has no saved
+resolution on startup, the driver must offer 1024x768 at 60 Hz. Windows may move
+windows off the virtual monitor when it disconnects. Do not make it the primary
+display or run other software that uses the same virtual monitor simultaneously.
+The controller also disconnects on normal shutdown or loss of its server
+connection; forced termination of both processes cannot guarantee cleanup.
+At startup, Second Screen checks for exactly one installed `ROOT\MTTVDD`
+device. If the device is missing, it downloads the pinned 26.12.3 signed
+Virtual Driver Control app to `%LOCALAPPDATA%\SecondScreen`, verifies its
+SignPath signature, and opens the app with administrator approval. Approve
+**Download & install**, set the virtual display count to at least one, and
+start Second Screen again. Setup does not start the streaming server
+automatically after Windows login.
 
 For an optional per-user setup, run the following from the extracted project:
 
@@ -60,8 +90,16 @@ Press Ctrl+C to stop it.
 The connection URL includes the access code, so normally the user only needs
 to tap **Connect**. To change it, tap **Change computer or connection
 details**: enter the Windows IPv4 address, the port selected in the Windows
-launcher, and the 48-character access code shown in the printed URL after
-`#`. Keep that code private. The iPad's own address is entered into the
+launcher, and the **8-character access code** printed on the computer.
+Letters are case-insensitive; the code excludes `0`, `1`, `I`, and `O`.
+The code does not expire and stays the same across launcher restarts because
+it is derived from the saved access token. HTTP and HTTPS retain separate codes.
+Direct `node` starts need the same `IPAD_DISPLAY_TOKEN` to retain their code.
+Five incorrect code attempts within a minute temporarily block code entry;
+this cooldown does not change or expire the code. Keep the code private.
+Existing saved 48-character tokens and direct secret URLs still work.
+The short code resolves to the long secret URL internally.
+The iPad's own address is entered into the
 Windows launcher, not in the app's computer-address field.
 To use it without Safari's browser controls, open the URL in Safari, tap Share,
 then Add to Home Screen, and open the resulting Second Screen icon. This is a
@@ -217,6 +255,9 @@ For a diagnostic check without starting the server:
 powershell.exe -NoProfile -File .\capture.ps1 -Check
 node --test .\server.test.js
 ```
+
+Use `-CheckAvailable` instead of `-Check` to check for an installed virtual
+display while it is disconnected. Both checks are read-only.
 
 ## Release status
 

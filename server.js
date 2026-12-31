@@ -8,12 +8,13 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
+const { createDisplayController } = require('./display-controller');
 
 const MAX_FRAME = 4 * 1024 * 1024;
 const captureScript = path.join(__dirname, 'capture.ps1');
 const icon = fs.readFileSync(path.join(__dirname, 'icon.png'));
 const app = fs.readFileSync(path.join(__dirname, 'app.html'));
-const appManifest = 'CACHE MANIFEST\n# Second Screen app shell v3\nCACHE:\n/app/\n/app/icon.png\nNETWORK:\n*\n';
+const appManifest = 'CACHE MANIFEST\n# Second Screen app shell v4\nCACHE:\n/app/\n/app/icon.png\nNETWORK:\n*\n';
 const powershell = path.join(process.env.SystemRoot || 'C:\\Windows',
   'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
@@ -45,8 +46,15 @@ function startCapture({ fps, quality, scale, allowTouch }) {
     { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 }
 
+function accessCodeForToken(token) {
+  if (!/^[a-f0-9]{48}$/.test(token)) throw new Error('A 48-character access token is required.');
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.createHash('sha256').update('second-screen-access-code-v1:').update(token).digest();
+  return Array.from(bytes.subarray(0, 8), (byte) => alphabet[byte & 31]).join('');
+}
+
 function createServer({ clientAddress, token, fps = 30, quality = 80, scale = 100, tls,
-  allowTouch = false, capture = startCapture }) {
+  allowTouch = false, capture = startCapture, displayControl }) {
   if (net.isIP(clientAddress) !== 4) throw new Error('The iPad address must be IPv4.');
   if (!/^[a-f0-9]{48}$/.test(token)) throw new Error('A 48-character access token is required.');
   if (!Number.isInteger(fps) || fps < 1 || fps > 60) throw new Error('Frame rate must be an integer from 1 to 60.');
@@ -56,6 +64,8 @@ function createServer({ clientAddress, token, fps = 30, quality = 80, scale = 10
   if (typeof allowTouch !== 'boolean') throw new Error('Touch must be enabled explicitly.');
   if (allowTouch && !tls) throw new Error('Touch requires HTTPS.');
   const root = `/${token}/`;
+  const accessCode = Buffer.from(accessCodeForToken(token));
+  let failedPairings = [];
   const page = `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -501,9 +511,23 @@ connect();
 </script>
 </body></html>`;
   let active = null;
+  let starting = false;
   let activeReady = false;
   let pendingTouch = null;
   let touchId = 0;
+
+  function pairingError(res, status, message, headers = {}) {
+    res.writeHead(status, {
+      ...headers,
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'"
+    }).end(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Second Screen</title></head><body><p>${message}</p>
+<button onclick="parent.postMessage('second-screen-change-connection', '*')">Change connection details</button>
+<p>Or return to the connection app and enter the code shown on the computer.</p></body></html>`);
+  }
 
   function finishTouch(status, message, child) {
     if (!pendingTouch || (child && pendingTouch.child !== child)) return;
@@ -515,7 +539,7 @@ connect();
     }
   }
 
-  const handler = (req, res) => {
+  const handler = async (req, res) => {
     if (req.socket.remoteAddress !== clientAddress) {
       res.writeHead(404).end();
       return;
@@ -602,6 +626,28 @@ connect();
       req.resume();
       return;
     }
+    if (req.url.startsWith('/pair/')) {
+      const now = Date.now();
+      failedPairings = failedPairings.filter((time) => now - time < 60000);
+      if (failedPairings.length >= 5) {
+        const retryAfter = Math.max(1, Math.ceil((60000 - (now - failedPairings[0])) / 1000));
+        pairingError(res, 429, 'Too many incorrect codes. Try again in ' + retryAfter + ' seconds.',
+          { 'Retry-After': String(retryAfter) });
+        return;
+      }
+      const match = /^\/pair\/([A-HJ-NP-Z2-9]{8})\/$/i.exec(req.url);
+      if (!match || !crypto.timingSafeEqual(Buffer.from(match[1].toUpperCase()), accessCode)) {
+        failedPairings.push(now);
+        pairingError(res, 404, 'Incorrect access code.');
+        return;
+      }
+      res.writeHead(303, {
+        Location: root,
+        'Cache-Control': 'no-store',
+        'Referrer-Policy': 'no-referrer'
+      }).end();
+      return;
+    }
     if (req.url === '/app/') {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
@@ -669,22 +715,48 @@ connect();
         return;
       }
       activeReady = true;
+      lastHealth = Date.now();
       console.log('The iPad decoded a frame from the virtual display.');
       res.writeHead(204, { 'Cache-Control': 'no-store' }).end();
       return;
     }
     if (req.url === root + 'health') {
+      if (active) lastHealth = Date.now();
       res.writeHead(active ? 204 : 409, { 'Cache-Control': 'no-store' }).end();
       return;
     }
-    if (active) {
+    if (active || starting) {
       res.writeHead(409, { 'Content-Type': 'text/plain' }).end('A viewer is already connected.');
       return;
     }
+    if (displayControl) {
+      starting = true;
+      try {
+        await displayControl.enable();
+      } catch (error) {
+        console.error(`Display activation failed: ${error.message}`);
+        if (!res.destroyed) res.writeHead(503).end('Could not activate the virtual display.');
+        return;
+      } finally {
+        starting = false;
+      }
+      if (res.destroyed) {
+        displayControl.idle();
+        return;
+      }
+    }
     const captureOptions = { fps: streamOptions.fps, quality: streamOptions.quality, scale: streamOptions.scale };
     if (allowTouch) captureOptions.allowTouch = true;
-    const child = capture(captureOptions);
+    let child;
+    try { child = capture(captureOptions); }
+    catch (error) {
+      console.error(`Capture failed: ${error.message}`);
+      if (displayControl) displayControl.idle();
+      res.writeHead(503).end('Could not start virtual display capture.');
+      return;
+    }
     active = child;
+    lastHealth = Date.now();
     activeReady = false;
     let bytes = Buffer.alloc(0);
     let frameSize = null;
@@ -701,14 +773,31 @@ connect();
       if (failed) return;
       failed = true;
       console.error(`Capture failed: ${message}`);
-      if (!child.stdin.destroyed) child.stdin.end('\n');
+      stopCapture();
       res.destroy();
+    }
+    const lease = displayControl ? setInterval(() => {
+      if (Date.now() - lastHealth > 30000) fail('viewer heartbeat timed out');
+    }, 5000) : null;
+    if (lease) lease.unref();
+    let stopTimer;
+    let captureClosed = false;
+    function stopCapture() {
+      if (captureClosed) return;
+      if (!stopTimer) {
+        stopTimer = setTimeout(() => {
+          console.error('Capture did not stop after disconnect; terminating the capture process.');
+          child.kill();
+        }, 5000);
+        stopTimer.unref();
+      }
+      if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end('\n');
     }
     res.on('drain', () => { blocked = false; });
     res.on('close', () => {
       if (active === child) activeReady = false;
       finishTouch(503, 'Touch result is unknown; the gesture may have been sent.', child);
-      if (!child.stdin.destroyed) child.stdin.end('\n');
+      stopCapture();
     });
     res.on('error', (error) => fail(error.message));
     child.stdin.on('error', (error) => {
@@ -733,8 +822,12 @@ connect();
     });
     child.on('error', (error) => fail(error.message));
     child.on('close', (code, signal) => {
+      captureClosed = true;
+      clearInterval(lease);
+      clearTimeout(stopTimer);
       if (stderrBuffer) process.stderr.write(stderrBuffer);
       if (active === child) { active = null; activeReady = false; }
+      if (displayControl) displayControl.idle();
       finishTouch(503, 'Touch result is unknown; the gesture may have been sent.', child);
       if (!res.destroyed) {
         if (code !== 0) fail(`process exited with ${signal || code}`);
@@ -766,9 +859,14 @@ connect();
       }
     });
   };
-  return tls
+  let lastHealth = 0;
+  const server = tls
     ? https.createServer({ key: tls.key, cert: tls.cert, minVersion: 'TLSv1.2' }, handler)
     : http.createServer(handler);
+  if (displayControl) {
+    server.on('close', () => displayControl.close());
+  }
+  return server;
 }
 
 if (require.main === module) {
@@ -798,8 +896,16 @@ if (require.main === module) {
     console.error('IPAD_ENABLE_TOUCH must be 0 or 1; touch requires HTTPS.');
     process.exitCode = 1;
   } else {
-    const check = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-File', captureScript, '-Check'],
+    let check = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-File', captureScript, '-CheckAvailable'],
       { encoding: 'utf8', windowsHide: true });
+    if (check.error || check.status !== 0) {
+      const repair = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-File',
+        path.join(__dirname, 'ensure-vdd.ps1'), '-Repair'], { encoding: 'utf8', windowsHide: false });
+      if (!repair.error && repair.status === 0) {
+        check = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-File', captureScript, '-CheckAvailable'],
+          { encoding: 'utf8', windowsHide: true });
+      }
+    }
     if (check.error || check.status !== 0) {
       console.error('Virtual display check failed:', check.error ? check.error.message : check.stderr.trim());
       process.exitCode = 1;
@@ -807,16 +913,40 @@ if (require.main === module) {
       const token = process.env.IPAD_DISPLAY_TOKEN === undefined
         ? crypto.randomBytes(24).toString('hex') : process.env.IPAD_DISPLAY_TOKEN;
       const tls = hasCert ? tlsCredentialsForAddress(address, certPath, keyPath) : undefined;
-      const server = createServer({ clientAddress, token, fps, quality, scale, tls, allowTouch });
+      let controller;
+      const displayControl = {
+        async enable() {
+          if (!controller) throw new Error('Display controller is not ready.');
+          await controller.enable();
+        },
+        idle() { if (controller) controller.idle(); },
+        close() { if (controller) controller.close(); }
+      };
+      const server = createServer({ clientAddress, token, fps, quality, scale, tls, allowTouch, displayControl });
+      function stop() {
+        displayControl.close();
+        server.close();
+        server.closeAllConnections();
+      }
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+      process.once('exit', () => displayControl.close());
       server.on('error', (error) => {
         console.error(`Streaming server failed: ${error.message}`);
         process.exitCode = 1;
       });
       server.listen(port, address, () => {
+        controller = createDisplayController({ onError(message) {
+          console.error(message);
+          process.exitCode = 1;
+          stop();
+        } });
         console.log(check.stdout.trim());
         console.log(`Capture target: ${fps} FPS, ${scale}% size, JPEG quality ${quality}.`);
-        console.log(`iPad URL: ${tls ? 'https' : 'http'}://${address}:${port}/${token}/`);
-        console.log(`Connection app: ${tls ? 'https' : 'http'}://${address}:${port}/app/#${token}`);
+        const accessCode = accessCodeForToken(token);
+        console.log(`Access code: ${accessCode}`);
+        console.log(`iPad URL: ${tls ? 'https' : 'http'}://${address}:${port}/pair/${accessCode}/`);
+        console.log(`Connection app: ${tls ? 'https' : 'http'}://${address}:${port}/app/#${accessCode}`);
         console.log(tls
           ? 'Use only a certificate trusted and verified on the iPad. Press Ctrl+C to stop.'
           : 'The stream is unencrypted; use only trusted Wi-Fi. Press Ctrl+C to stop.');
@@ -826,4 +956,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { createServer, tlsCredentialsForAddress };
+module.exports = { createServer, tlsCredentialsForAddress, accessCodeForToken };
